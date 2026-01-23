@@ -396,6 +396,13 @@
       // MM/DD/YYYY or M/D/YYYY
       let m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
       if (m) return `${m[3]}-${String(m[1]).padStart(2,'0')}-${String(m[2]).padStart(2,'0')}`;
+      // MM/DD/YY or M/D/YY (assume 20YY)
+      m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2})$/);
+      if (m) {
+        const yy = parseInt(m[3], 10);
+        const yyyy = 2000 + yy;
+        return `${yyyy}-${String(m[1]).padStart(2,'0')}-${String(m[2]).padStart(2,'0')}`;
+      }
       // YYYY-MM-DD or YYYY/M/D
       m = s.match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})$/);
       if (m) return `${m[1]}-${String(m[2]).padStart(2,'0')}-${String(m[3]).padStart(2,'0')}`;
@@ -457,12 +464,14 @@
       // Make comparisons robust across line breaks / spacing differences
       const s = normalizeText(value);
       if (!s) return '';
-      return s
-        .replace(/\r\n/g, '\n')
-        .replace(/\n+/g, '; ')
-        .replace(/\s*;\s*/g, '; ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const unified = s.replace(/\r\n/g, '\n');
+      // Split by semicolons/newlines, drop empty tokens to avoid creating "; ;"
+      const tokens = unified
+        .replace(/\n+/g, ';')
+        .split(';')
+        .map(t => t.replace(/\s+/g, ' ').trim())
+        .filter(t => t.length > 0);
+      return tokens.join('; ');
     }
 
     function escapeHtml(s) {
@@ -497,33 +506,124 @@
     }
 
     function isTruthyMark(value) {
-      const s = normalizeText(value).toLowerCase();
-      return s === 'x' || s === 'a' || s === 'yes' || s === '1' || s === 'true';
+      const s = normalizeText(value);
+      if (!s) return false;
+      // Accept common marks: x/X, Greek chi (Χ/χ) used in some IAL files, multiplication sign ×, checkmarks.
+      // Also accept A/1/yes/true.
+      const t = s.normalize('NFKC').trim().toLowerCase();
+      return (
+        t === 'x' ||
+        t === 'a' ||
+        t === 'yes' ||
+        t === '1' ||
+        t === 'true' ||
+        t === 'χ' || // greek chi
+        t === '×' || // multiplication sign
+        t === '✓' ||
+        t === '✔'
+      );
     }
 
     // ===== Extractors (baseline: IAL) =====
     function buildPnLevelMap(sheetPnLevel) {
-      // header row is 8; data starts at 9
+      // Robust header-based parsing:
+      // - Find the header row containing "Offering PN"
+      // - For Product Title, prefer the column whose owner row is "PM" and header is "Product Title"
+      //   (This fixes Invoice Description source for IAL87631 where Product Title is in column N, owner=PM.)
+      const range = getEffectiveRange(sheetPnLevel, 'A1:ZZ5000');
+
+      let headerRow = null;
+      let pnCol = null;
+      const maxHeaderScanR = Math.min(range.e.r, 200);
+      const maxHeaderScanC = Math.min(range.e.c, 400);
+      for (let r = range.s.r; r <= maxHeaderScanR; r++) {
+        for (let c = range.s.c; c <= maxHeaderScanC; c++) {
+          const v = getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c }));
+          if (v === 'Offering PN') {
+            headerRow = r;
+            pnCol = c;
+            break;
+          }
+        }
+        if (headerRow !== null) break;
+      }
+      // fallback to legacy template positions (row 8, col C)
+      if (headerRow === null) headerRow = 7; // 0-based => Excel row 8
+      if (pnCol === null) pnCol = XLSX.utils.decode_col('C');
+      const ownerRow = headerRow > 0 ? headerRow - 1 : null;
+
+      const findCol = (headerPredicate, ownerPredicate = null) => {
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const header = getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r: headerRow, c }));
+          if (!headerPredicate(header)) continue;
+          if (ownerPredicate && ownerRow !== null) {
+            const owner = getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r: ownerRow, c }));
+            if (!ownerPredicate(owner)) continue;
+          }
+          return c;
+        }
+        return null;
+      };
+
+      const eqi = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+      const containsI = (a, needle) => String(a || '').toLowerCase().includes(String(needle || '').toLowerCase());
+      const ownerIsPM = (owner) => String(owner || '').trim().toUpperCase().startsWith('PM');
+
+      // Product Title: PM column preferred; else any Product Title; else legacy "Description"
+      const titleCol =
+        findCol(h => eqi(h, 'Product Title'), ownerIsPM) ??
+        findCol(h => eqi(h, 'Product Title')) ??
+        findCol(h => eqi(h, 'Description')) ??
+        XLSX.utils.decode_col('D');
+
+      const eowCol =
+        findCol(h => containsI(h, 'Early Order Window') || containsI(h, '(EOW)')) ??
+        XLSX.utils.decode_col('F');
+      const adCol =
+        findCol(h => containsI(h, 'Announcement Date') || containsI(h, '(AD)')) ??
+        XLSX.utils.decode_col('G');
+      const gaCol =
+        findCol(h => containsI(h, 'Planned Availability') || containsI(h, '(GA)') || containsI(h, 'General Availability')) ??
+        XLSX.utils.decode_col('H');
+      const l1Col =
+        findCol(h => containsI(h, 'L1 Category')) ??
+        XLSX.utils.decode_col('I');
+      const l2Col =
+        findCol(h => containsI(h, 'L2 Category')) ??
+        XLSX.utils.decode_col('J');
+      const productHierarchyCol =
+        findCol(h => eqi(h, 'Product Hierarchy')) ??
+        XLSX.utils.decode_col('K');
+      const supportedOSCol =
+        findCol(h => eqi(h, 'Supported Operating Systems')) ??
+        XLSX.utils.decode_col('L');
+
       const map = new Map();
-      let row = 9;
-      while (row < 5000) {
-        const pn = normalizeText(sheetPnLevel[`C${row}`]?.v);
-        const marker = normalizeText(sheetPnLevel[`A${row}`]?.v);
-        if (!pn) break;
+      let emptyStreak = 0;
+      for (let r = headerRow + 1; r <= Math.min(range.e.r, 50000); r++) {
+        const pn = normalizeText(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: pnCol })));
+        const marker = normalizeText(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: range.s.c })));
         if (marker === '#EOF') break;
+
+        if (!pn) {
+          emptyStreak++;
+          if (emptyStreak >= 50) break;
+          continue;
+        }
+        emptyStreak = 0;
+
         map.set(pn, {
           pn,
-          productTitle: normalizeText(sheetPnLevel[`D${row}`]?.v),
-          eow: normalizeDate(sheetPnLevel[`F${row}`]?.v),
-          ad: normalizeDate(sheetPnLevel[`G${row}`]?.v),
-          ga: normalizeDate(sheetPnLevel[`H${row}`]?.v),
-          l1: normalizeText(sheetPnLevel[`I${row}`]?.v),
-          l2: normalizeText(sheetPnLevel[`J${row}`]?.v),
-          productHierarchy: normalizeText(sheetPnLevel[`K${row}`]?.v),
-          supportedOS: normalizeText(sheetPnLevel[`L${row}`]?.v),
-          row
+          productTitle: normalizeText(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: titleCol }))),
+          eow: normalizeDate(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: eowCol }))),
+          ad: normalizeDate(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: adCol }))),
+          ga: normalizeDate(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: gaCol }))),
+          l1: normalizeText(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: l1Col }))),
+          l2: normalizeText(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: l2Col }))),
+          productHierarchy: normalizeText(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: productHierarchyCol }))),
+          supportedOS: normalizeText(getCellText(sheetPnLevel, XLSX.utils.encode_cell({ r, c: supportedOSCol }))),
+          row: r + 1 // 1-based row number for display
         });
-        row++;
       }
       return map;
     }
@@ -837,10 +937,9 @@
         }
         emptyStreak = 0;
 
-        // stop if we reached another audience block title
-        if (String(name).toLowerCase().includes('audience') && String(name).toLowerCase().includes('public') == False) {
-          break;
-        }
+        // stop if we reached another audience block title (non-PUBLIC)
+        const nameLower = String(name || '').toLowerCase();
+        if (nameLower.includes('audience') && !nameLower.includes('public')) break;
 
         if (!code) continue;
         pnCols.forEach(p => {
